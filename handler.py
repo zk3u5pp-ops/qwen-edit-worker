@@ -35,6 +35,9 @@ Input format:
         "use_fp8": bool,               # Optional legacy alias (default: true)
         "gguf_quant": str,             # Optional: Q6_K | Q8_0 | Q4_K_M
         "lightning_steps": int,        # Optional: 4 (default) or 8
+        "use_sexgod": bool,            # Optional (default: false) - stack the
+                                       # SexGod anatomy LoRA + Unblur LoRA on
+                                       # top of Lightning (same step count).
         "seed": int,                   # Optional (random if not set)
         "num_inference_steps": int,    # Accepted but ignored: steps are fixed
                                        # by the Lightning LoRA (4 or 8).
@@ -84,6 +87,21 @@ LORA_FILES = {
     8: "Qwen-Image-Edit-2511-Lightning-8steps-V1.0-bf16.safetensors",
 }
 
+# Optional anatomy-realism LoRA stack (input `use_sexgod`, default false).
+# SexGod Female Nudity v2 (Qwen-Image-Edit-2511, ai-toolkit format - loads via
+# diffusers load_lora_weights) teaches realistic female anatomy; the author
+# requires the Unblur-Upscale LoRA stacked after it at strength 1.0 or the
+# output goes soft. Unblur variants are step-matched: _5 for the 4-step
+# Lightning, _10 for the 8-step Lightning. Both are loaded lazily on the first
+# sexgod job so normal jobs pay no extra cold-start download.
+SEXGOD_REPO = "Gotlayeh/loras"
+SEXGOD_FILE = "SEXGOD_FemaleNudity_QwenEdit_2511_v2.safetensors"
+UNBLUR_REPO = "prithivMLmods/Qwen-Image-Edit-2511-Unblur-Upscale"
+UNBLUR_FILES = {
+    4: "Qwen-Image-Edit-Unblur-Upscale_5.safetensors",
+    8: "Qwen-Image-Edit-Unblur-Upscale_10.safetensors",
+}
+
 GGUF_FILES = {
     "Q6_K": "qwen-image-edit-2511-Q6_K.gguf",  # 17.95GB (default)
     "Q8_0": "qwen-image-edit-2511-Q8_0.gguf",  # 22.35GB (tighter on 24GB)
@@ -115,6 +133,9 @@ MAX_IMAGE_DIM = 1024
 # Lazy-loaded pipeline
 _pipeline = None
 _pipeline_config = {}
+# Whether the SexGod/Unblur adapters are loaded on the current pipeline
+# instance. Reset every time the pipeline is (re)built.
+_sexgod_loaded = False
 
 
 def log(message: str) -> None:
@@ -246,7 +267,7 @@ def load_transformer_gguf(gguf_quant: str):
 
 def get_pipeline(backend: str, gguf_quant: str = "Q6_K", lightning_steps: int = 4):
     """Get or initialize the diffusers pipeline (lazy loading)."""
-    global _pipeline, _pipeline_config
+    global _pipeline, _pipeline_config, _sexgod_loaded
 
     from diffusers import FlowMatchEulerDiscreteScheduler, QwenImageEditPlusPipeline
 
@@ -308,10 +329,34 @@ def get_pipeline(backend: str, gguf_quant: str = "Q6_K", lightning_steps: int = 
         LORA_REPO, weight_name=lora_file, adapter_name="lightning"
     )
     _pipeline.set_adapters(["lightning"], adapter_weights=[1.0])
+    _sexgod_loaded = False
 
     _pipeline_config = current_config
     log(f"Pipeline loaded in {time.time() - start:.1f}s")
     return _pipeline
+
+
+def ensure_sexgod_adapters(pipe, lightning_steps: int) -> None:
+    """Load the SexGod + Unblur adapters onto the pipeline (once per build).
+
+    Called lazily on the first `use_sexgod` job so workers that never serve
+    one skip the ~2.6GB download. Adapter switching itself is cheap, so
+    handle_edit re-selects the active adapter set on every job.
+    """
+    global _sexgod_loaded
+    if _sexgod_loaded:
+        return
+    log(f"Loading SexGod LoRA: {SEXGOD_REPO}/{SEXGOD_FILE}")
+    pipe.load_lora_weights(
+        SEXGOD_REPO, weight_name=SEXGOD_FILE, adapter_name="sexgod"
+    )
+    unblur_file = UNBLUR_FILES[lightning_steps]
+    log(f"Loading Unblur LoRA ({lightning_steps} steps): {unblur_file}")
+    pipe.load_lora_weights(
+        UNBLUR_REPO, weight_name=unblur_file, adapter_name="unblur"
+    )
+    _sexgod_loaded = True
+    log("SexGod + Unblur adapters loaded")
 
 
 def upload_to_r2(image_base64: str, job_id: str, r2_config: dict):
@@ -386,6 +431,8 @@ def handle_edit(job_input: dict, job_id: str, work_dir: Path) -> dict:
     if lightning_steps not in LORA_FILES:
         return {"error": f"lightning_steps must be 4 or 8, got {lightning_steps}"}
 
+    use_sexgod = bool(job_input.get("use_sexgod", False))
+
     seed = job_input.get("seed")
     auto_resize = job_input.get("auto_resize", True)
     r2_config = job_input.get("r2")
@@ -425,8 +472,18 @@ def handle_edit(job_input: dict, job_id: str, work_dir: Path) -> dict:
 
     pipe = get_pipeline(backend, gguf_quant, lightning_steps)
 
+    # Adapter set is selected per job: Lightning alone for normal edits, or
+    # Lightning + SexGod + Unblur stacked (all 1.0) for anatomy-realism edits.
+    if use_sexgod:
+        ensure_sexgod_adapters(pipe, lightning_steps)
+        pipe.set_adapters(
+            ["lightning", "sexgod", "unblur"], adapter_weights=[1.0, 1.0, 1.0]
+        )
+    else:
+        pipe.set_adapters(["lightning"], adapter_weights=[1.0])
+
     log(f"Running edit: backend={backend}, steps={lightning_steps}, "
-        f"true_cfg_scale=1.0")
+        f"use_sexgod={use_sexgod}, true_cfg_scale=1.0")
     gen_start = time.time()
     try:
         generator = torch.Generator(device="cuda").manual_seed(seed)
@@ -461,6 +518,7 @@ def handle_edit(job_input: dict, job_id: str, work_dir: Path) -> dict:
         "num_inference_steps": lightning_steps,
         "backend": backend,
         "use_fp8": backend == "torchao_fp8",
+        "use_sexgod": use_sexgod,
     }
 
     if r2_config:
